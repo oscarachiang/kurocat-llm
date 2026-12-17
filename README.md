@@ -150,6 +150,27 @@ python3 brain.py --chat "帮我看看这段代码" --profile local-ollama
 
 ---
 
+## 多客户端接入（OpenCode / DeepSeek Harness / Antigravity / Claude Code / Codex）
+
+除了后台桌面伴侣守护进程外，本项目还为常见 AI 编程客户端提供原生插件或 Hook 桥接，均会自动读取 `config.json`（支持 `--set-model` / `--use-profile` 热切换模型）与 `live_lines.json`：
+
+- **OpenCode（1.x & 2.x）**：
+  将 `plugins/opencode/kurocat.js` 复制到 `~/.config/opencode/plugins/kurocat.js` 并重启 OpenCode。
+  ```bash
+  mkdir -p ~/.config/opencode/plugins
+  cp plugins/opencode/kurocat.js ~/.config/opencode/plugins/kurocat.js
+  ```
+- **DeepSeek Harness（Cordis 插件）**：
+  将 `plugins/deepseek-harness/index.js` 覆盖到你的 DeepSeek Harness `dsh-kurocat` 插件目录（例如 `~/.dsh/profiles/desktop/node_modules/dsh-kurocat/index.js`）。
+- **Antigravity / Claude Code / Codex / Gemini CLI**：
+  在对应客户端的 Hook 配置中将 `SessionStart`、`PreToolUse`、`PostToolUse`、`Stop`、`SessionEnd` 指向：
+  ```bash
+  python3 /path/to/kurocat-llm/antigravity_hook.py --client "Claude Code"
+  ```
+  （通过 `--client` 指定客户端显示名称，默认 `Antigravity`；也可用 `KUROCAT_BRAIN_DIR` 环境变量指定配置目录）。
+
+---
+
 ## 日常使用与服务管理
 
 ### 手动命令

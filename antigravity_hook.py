@@ -220,9 +220,15 @@ def _post_trigger_action(cfg: dict, text: str, action: str = "happy", ttl_ms: in
         pass
 
 
-def handle_hook_event(data: dict, cfg: dict | None = None) -> dict:
+def handle_hook_event(data: dict, cfg: dict | None = None, client_name: str | None = None) -> dict:
     """Process a single hook event payload and return the dispatched KuroCat action."""
     cfg = cfg if cfg is not None else _load_cfg()
+    client = (
+        client_name
+        or str(data.get("client") or "").strip()
+        or os.environ.get("KUROCAT_HOOK_CLIENT", "").strip()
+        or "Antigravity"
+    )
     event = str(
         data.get("hook_event_name")
         or data.get("hookEventName")
@@ -247,40 +253,40 @@ def handle_hook_event(data: dict, cfg: dict | None = None) -> dict:
         tool_input = {}
     cwd = str(data.get("cwd") or data.get("workspace") or "")
     cwd_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
-    sid = f"Antigravity·{cwd_name}" if cwd_name else "Antigravity"
+    sid = f"{client}·{cwd_name}" if cwd_name else client
 
     if event in ("SessionStart", "session_start"):
         fallback = _pick(["本喵勉强上线监工了喵~", "又来写Bug了？本喵盯着你呢喵"])
-        text = _llm_line(cfg, f"AI 助手刚上线开始新会话（项目：{cwd_name or '桌面'}）", fallback, 1.8)
+        text = _llm_line(cfg, f"{client} 刚上线开始新会话（项目：{cwd_name or '桌面'}）", fallback, 1.8)
         status, auto_type, sound, ttl = "thinking", False, False, 15000
     elif event in ("PreInvocation", "pre_invocation", "PreToolUse", "pre_tool_use") and not tool:
         fallback = _pick(["托腮想怎么收拾这烂摊子喵…", "动脑子中，别吵本喵喵…"], "thinking")
-        text = _llm_line(cfg, "AI 助手正在思考下一步怎么做", fallback, 1.8)
+        text = _llm_line(cfg, f"{client} 正在思考下一步怎么做", fallback, 1.8)
         status, auto_type, sound, ttl = "thinking", False, False, 180000
     elif tool or event in ("PostToolUse", "post_tool_use", "PreToolUse", "pre_tool_use"):
         status, fallback, auto_type, desc = _describe_tool(tool or "tool", tool_input)
         _record_session_action(sid, desc)
-        text = _llm_line(cfg, f"AI 助手正在{desc}", fallback, 1.8)
+        text = _llm_line(cfg, f"{client} 正在{desc}", fallback, 1.8)
         sound, ttl = False, 180000
     elif event in ("Stop", "stop"):
         actions = _pop_session_actions(sid)
         detail = "、".join(actions) if actions else "一轮对话处理"
         proj = f"项目 {cwd_name}，" if cwd_name else ""
         fallback = _pick(["居然真搞定了？勉强夸你一句喵~", "总算写完了，手没废吧喵？"], "done")
-        text = _llm_line(cfg, f"AI 助手（{proj}刚完成了：{detail}）", fallback, 2.5)
-        _post_kurocat(cfg, {"session": sid, "source": "Antigravity", "status": "idle", "ttlMs": 500})
+        text = _llm_line(cfg, f"{client}（{proj}刚完成了：{detail}）", fallback, 2.5)
+        _post_kurocat(cfg, {"session": sid, "source": client, "status": "idle", "ttlMs": 500})
         _post_trigger_action(cfg, text, action="happy", ttl_ms=6000)
         return {"event": event, "status": "idle", "text": text}
     elif event in ("SessionEnd", "session_end"):
         _pop_session_actions(sid)
-        _post_kurocat(cfg, {"session": sid, "source": "Antigravity", "status": "idle", "ttlMs": 500})
+        _post_kurocat(cfg, {"session": sid, "source": client, "status": "idle", "ttlMs": 500})
         return {"event": event, "status": "idle", "text": ""}
     else:
         fallback = _pick(["托腮想怎么收拾这烂摊子喵…", "盯梢中，别想摸鱼喵…"], "thinking")
-        text = _llm_line(cfg, "AI 助手正在处理任务", fallback, 1.8)
+        text = _llm_line(cfg, f"{client} 正在处理任务", fallback, 1.8)
         status, auto_type, sound, ttl = "thinking", False, False, 180000
 
-    source = f"Antigravity · {cwd_name}" if cwd_name else "Antigravity"
+    source = f"{client} · {cwd_name}" if cwd_name else client
     payload = {
         "session": sid,
         "source": source,
@@ -295,12 +301,18 @@ def handle_hook_event(data: dict, cfg: dict | None = None) -> dict:
 
 
 def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--client", type=str, default=None)
+    args, _ = parser.parse_known_args()
+
     raw = sys.stdin.read().strip()
     try:
         data = json.loads(raw) if raw else {}
     except json.JSONDecodeError:
         data = {}
-    handle_hook_event(data)
+    handle_hook_event(data, client_name=args.client)
     return 0
 
 
