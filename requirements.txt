@@ -1,0 +1,3 @@
+# Core runtime uses Python 3.10+ standard library only (zero required third-party packages).
+# Optional: install Pillow for screenshot downscaling & ScreenDiffTracker when vision_enabled=true.
+Pillow>=10.0.0

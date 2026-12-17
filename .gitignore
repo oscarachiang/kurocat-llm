@@ -1,0 +1,8 @@
+config.json
+memory.db
+live_lines.json
+__pycache__/
+*.py[cod]
+*.tmp
+.pytest_cache/
+.DS_Store

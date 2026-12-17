@@ -1,0 +1,33 @@
+{
+  "api_base_url": "https://api.openai.com/v1",
+  "api_key": "sk-your-api-key-here",
+  "model": "gpt-4o-mini",
+  "profiles": {
+    "openai-fast": {
+      "api_base_url": "https://api.openai.com/v1",
+      "api_key": "sk-your-api-key-here",
+      "model": "gpt-4o-mini"
+    },
+    "deepseek": {
+      "api_base_url": "https://api.deepseek.com/v1",
+      "api_key": "sk-your-deepseek-key",
+      "model": "deepseek-chat"
+    },
+    "local-ollama": {
+      "api_base_url": "http://127.0.0.1:11434/v1",
+      "api_key": "ollama",
+      "model": "qwen2.5:7b"
+    }
+  },
+  "active_profile": "",
+  "kurocat_mcp_url": "http://127.0.0.1:27420/mcp",
+  "cat_name": "Tom",
+  "persona": "一只毒舌但很关心主人的黑色燕尾服猫，说话简短可爱、偶尔带点猫猫语气词，绝不说教。",
+  "interval_minutes": 5,
+  "min_trigger_seconds": 45,
+  "active_window_aware": true,
+  "vision_enabled": false,
+  "sound_enabled": true,
+  "bubble_ttl_ms": 12000,
+  "break_remind_minutes": 60
+}

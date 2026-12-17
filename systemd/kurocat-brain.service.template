@@ -1,0 +1,14 @@
+[Unit]
+Description=KuroCat Brain (OpenAI-compatible LLM Companion Sidecar for KuroCat)
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=__WORKDIR__
+ExecStart=/usr/bin/python3 __WORKDIR__/brain.py --daemon
+Restart=always
+RestartSec=10
+PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR DISPLAY
+
+[Install]
+WantedBy=default.target
