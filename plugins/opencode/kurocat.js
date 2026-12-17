@@ -203,7 +203,7 @@ function post(cfg, sid, status, text, extra) {
 }
 
 let _lastStepLlmAt = 0;
-function postWithLlm(sid, status, sceneDesc, fallbackText, extra) {
+function postWithLlm(sid, status, sceneDesc, fallbackText, extra, isStillBusy = null) {
   const cfg = loadBrainConfig();
   const now = Date.now();
   const canCallLlm = Boolean(cfg.apiBaseUrl) && (cfg.apiKey || cfg.apiBaseUrl.includes('127.0.0.1') || cfg.apiBaseUrl.includes('localhost'));
@@ -237,12 +237,14 @@ function postWithLlm(sid, status, sceneDesc, fallbackText, extra) {
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
+        if (status !== 'done' && status !== 'error' && isStillBusy && !isStillBusy()) return;
         const line = extractPlainLine(d?.choices?.[0]?.message?.content || '', 68);
         const msg = line || fallbackText;
         if (status === 'done') postTriggerAction(cfg, msg, 'happy', 6000);
         else post(cfg, sid, status, msg, extra);
       })
       .catch(() => {
+        if (status !== 'done' && status !== 'error' && isStillBusy && !isStillBusy()) return;
         if (status === 'done') postTriggerAction(cfg, fallbackText, 'happy', 6000);
         else post(cfg, sid, status, fallbackText, extra);
       })
@@ -287,7 +289,7 @@ function createBridge() {
       }
       const fb = describeTool(tool, args);
       const desc = target ? `OpenCode 正在用 ${tool} 处理 ${target}` : `OpenCode 正在使用 ${tool}`;
-      postWithLlm(sid, 'working', desc, fb, { tool, autoType: true });
+      postWithLlm(sid, 'working', desc, fb, { tool, autoType: true }, () => busySessions.has(sid));
     },
 
     toolAfter(rawSid, toolName, output) {

@@ -408,6 +408,7 @@ export function apply(ctx, config = {}) {
         key: `dsh:${id}`,
         project: undefined,
         turnActive: false,
+        turnGen: 0,
         openTools: new Map(),
         waitingCallId: undefined,
         waitingApprovalId: undefined,
@@ -459,10 +460,10 @@ export function apply(ctx, config = {}) {
   const emitWithLlm = (rec, status, sceneDesc, fallbackText, opts = {}) => {
     const cfg = loadBrainConfig();
     const now = Date.now();
+    const capturedGen = rec.turnGen;
     const canCallLlm = Boolean(cfg.apiBaseUrl) && (cfg.apiKey || cfg.apiBaseUrl.includes('127.0.0.1') || cfg.apiBaseUrl.includes('localhost'));
     if (!canCallLlm || (now - lastLlmAt < 4000 && status !== 'done' && status !== 'error')) {
       emitFor(rec, status, fallbackText, opts);
-      if (status === 'done') postTriggerAction(cfg, fallbackText, 'happy', 6000);
       return;
     }
     lastLlmAt = now;
@@ -490,21 +491,20 @@ export function apply(ctx, config = {}) {
       })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
+          if (status !== 'done' && status !== 'error' && (!rec.turnActive || rec.turnGen !== capturedGen)) return;
           const line = extractPlainLine(d?.choices?.[0]?.message?.content || '', 68);
           const msg = line || fallbackText;
           emitFor(rec, status, msg, opts);
-          if (status === 'done') postTriggerAction(cfg, msg, 'happy', 6000);
         })
         .catch(() => {
+          if (status !== 'done' && status !== 'error' && (!rec.turnActive || rec.turnGen !== capturedGen)) return;
           emitFor(rec, status, fallbackText, opts);
-          if (status === 'done') postTriggerAction(cfg, fallbackText, 'happy', 6000);
         })
         .finally(() => {
           if (timer) clearTimeout(timer);
         });
     } catch {
       emitFor(rec, status, fallbackText, opts);
-      if (status === 'done') postTriggerAction(cfg, fallbackText, 'happy', 6000);
     }
   };
 
@@ -517,6 +517,7 @@ export function apply(ctx, config = {}) {
     switch (event.type) {
       case 'turn/start': {
         rec.turnActive = true;
+        rec.turnGen += 1;
         rec.openTools.clear();
         rec.waitingCallId = undefined;
         rec.waitingApprovalId = undefined;
@@ -650,6 +651,7 @@ export function apply(ctx, config = {}) {
       }
       case 'turn/end': {
         rec.turnActive = false;
+        rec.turnGen += 1;
         rec.openTools.clear();
         rec.waitingCallId = undefined;
         rec.waitingApprovalId = undefined;
