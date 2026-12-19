@@ -71,6 +71,17 @@ class TestKuroCatBrain(unittest.TestCase):
         plain = extract_plain_line("{'action': 'tail', 'text': '终端在滚，本猫就当看金鱼游过喵。'}")
         self.assertEqual(plain, "终端在滚，本猫就当看金鱼游过喵。")
 
+        # Truncated JSON without closing brace must still recover action & text cleanly
+        trunc = LLMClient._parse_reaction('{"action": "curious", "text": "喵，这软件叫反重力？那本猫飘')
+        self.assertEqual(trunc, {"action": "curious", "text": "喵，这软件叫反重力？那本猫飘"})
+
+        trunc_plain = extract_plain_line('{"action": "happy", "text": "喵……')
+        self.assertEqual(trunc_plain, "喵……")
+
+        # Structured dict with only action and no text must not leak raw JSON
+        only_action = extract_plain_line('{"action": "happy"}')
+        self.assertEqual(only_action, "")
+
         c = LLMClient._parse_chat('{"action":"invalid","bubble":"短气泡","reply":"完整回复"}')
         self.assertEqual(c["action"], "happy")
         self.assertEqual(c["bubble"], "短气泡")

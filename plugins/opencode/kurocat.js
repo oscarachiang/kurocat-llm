@@ -64,6 +64,7 @@ function hookUrlOf(mcpUrl) {
 function extractPlainLine(rawText, maxLen = 68) {
   let text = String(rawText || '').trim();
   const fenced = text.replace(/^```(?:json|python)?\s*|\s*```$/gm, '').trim();
+  let extracted = '';
   const match = fenced.match(/\{[\s\S]*\}/);
   if (match) {
     const snippet = match[0];
@@ -83,13 +84,28 @@ function extractPlainLine(rawText, maxLen = 68) {
     if (parsed && typeof parsed === 'object') {
       for (const k of ['text', 'bubble', 'reply', 'message', 'content']) {
         if (typeof parsed[k] === 'string' && parsed[k].trim()) {
-          text = parsed[k].trim();
+          extracted = parsed[k].trim();
           break;
         }
       }
     }
   }
-  return text.replace(/^```(?:\w+)?\s*|\s*```$/gm, '').replace(/^["'“”`\s]+|["'“”`\s]+$/g, '').slice(0, maxLen);
+  if (!extracted) {
+    for (const k of ['text', 'bubble', 'reply', 'message', 'content']) {
+      const m = fenced.match(new RegExp(`["']${k}["']\\s*:\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'((?:[^'\\\\]|\\\\.)*)'|"([^"\\n}]+)|'([^'\\n}]+))`));
+      const val = m && (m[1] || m[2] || m[3] || m[4]);
+      if (val && val.trim()) {
+        extracted = val.trim();
+        break;
+      }
+    }
+  }
+  if (extracted) text = extracted;
+  text = text.replace(/^```(?:\w+)?\s*|\s*```$/gm, '').replace(/^["'“”`\s]+|["'“”`\s]+$/g, '');
+  if (text.startsWith('{') || /["'](?:action|text|bubble|reply)["']\s*:/.test(text)) {
+    return '';
+  }
+  return text.slice(0, maxLen);
 }
 
 function extractTarget(args) {

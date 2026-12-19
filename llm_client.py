@@ -12,30 +12,46 @@ from typing import Any
 VALID_ACTIONS = ("happy", "pet", "boop", "chin", "curious", "think", "sleep", "wake")
 
 
+def _extract_partial_fields(raw_text: str) -> dict[str, str] | None:
+    """Recover action/text/bubble/reply from truncated or malformed JSON/dict output."""
+    result: dict[str, str] = {}
+    for key in ("action", "text", "bubble", "reply", "message", "content"):
+        # Match complete quoted value first, then unclosed trailing value (truncated by max_tokens)
+        m = re.search(
+            rf"""["']{key}["']\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|"([^"\n}}]+)|'([^'\n}}]+))""",
+            raw_text,
+            flags=re.DOTALL,
+        )
+        if m:
+            val = next((g for g in m.groups() if g is not None), "").strip()
+            if val:
+                result[key] = val.replace('\\"', '"').replace("\\'", "'")
+    return result or None
+
+
 def _parse_structured_dict(raw_text: str) -> dict[str, Any] | None:
-    """Parse a JSON object or Python-style dict literal from LLM output."""
+    """Parse a JSON object, Python dict literal, or truncated structured payload from LLM output."""
     cleaned = re.sub(r"^```(?:json|python)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE).strip()
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-    if not match:
-        return None
-    snippet = match.group(0)
-    try:
-        parsed = json.loads(snippet)
-        if isinstance(parsed, dict):
-            return parsed
-    except (json.JSONDecodeError, TypeError, ValueError):
-        pass
-    try:
-        parsed = ast.literal_eval(snippet)
-        if isinstance(parsed, dict):
-            return parsed
-    except (SyntaxError, ValueError, TypeError):
-        pass
-    return None
+    if match:
+        snippet = match.group(0)
+        try:
+            parsed = json.loads(snippet)
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+        try:
+            parsed = ast.literal_eval(snippet)
+            if isinstance(parsed, dict):
+                return parsed
+        except (SyntaxError, ValueError, TypeError):
+            pass
+    return _extract_partial_fields(cleaned)
 
 
 def extract_plain_line(raw_text: str, max_len: int = 68) -> str:
-    """Extract clean plain text from an LLM reply, unwrapping accidental JSON/dict payloads."""
+    """Extract clean plain text from an LLM reply, unwrapping accidental or truncated JSON/dict payloads."""
     text = raw_text.strip()
     parsed = _parse_structured_dict(text)
     if parsed:
@@ -44,8 +60,14 @@ def extract_plain_line(raw_text: str, max_len: int = 68) -> str:
             if isinstance(val, str) and val.strip():
                 text = val.strip()
                 break
+        else:
+            # Structured dict had no text-like field (e.g. only {"action": "happy"})
+            return ""
     text = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
     text = text.strip('"\'“”` ')
+    # Never leak raw JSON/dict syntax into a pet bubble
+    if text.startswith("{") or re.search(r"""["'](?:action|text|bubble|reply)["']\s*:""", text):
+        return ""
     return text[:max_len]
 
 
@@ -136,7 +158,7 @@ class LLMClient:
                 {"role": "user", "content": user_content},
             ],
             temperature=0.85,
-            max_tokens=200,
+            max_tokens=400,
         )
         return self._parse_reaction(raw_text)
 
