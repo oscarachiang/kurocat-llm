@@ -5,12 +5,24 @@ from __future__ import annotations
 from datetime import datetime
 import json
 from pathlib import Path
+import random
 from typing import Any
 
 from context_watcher import DesktopContext, ScreenDiffTracker, capture_screenshot_png, get_active_window
 from kurocat_mcp import KuroCatMCPClient
 from llm_client import VALID_ACTIONS, LLMClient
 from memory_store import MemoryStore
+
+_TOPIC_ANGLES = (
+    "从当前窗口或正在做的事里找一个具体细节吐槽",
+    "假装自己是严肃的技术总监在旁边监工",
+    "用猫的视角脑补一个荒诞或搞笑的小剧场",
+    "分享一个简短的猫猫日常（舔毛、伸懒腰、盯窗外）",
+    "对主人刚才的操作或节奏给一句反差萌点评",
+    "突然认真三秒然后秒破功犯懒",
+    "拿当前时间点开个小玩笑",
+    "挑剔一下界面配色、排版或命名风格",
+)
 
 
 class PetEngine:
@@ -84,10 +96,11 @@ class PetEngine:
     ) -> dict[str, Any]:
         """Generate a contextual encouragement via LLM and display it on KuroCat."""
         ctx = get_active_window() if self.cfg.get("active_window_aware", True) else DesktopContext("", "", "desktop")
-        recent = self.memory.recent_texts(limit=5)
+        recent = self.memory.recent_texts(limit=10)
         recalled = self.memory.recall_memories(f"{ctx.category} {ctx.app_name} {ctx.window_title}", limit=2)
         now = datetime.now()
         now_str = now.strftime("%H:%M")
+        angle = random.choice(_TOPIC_ANGLES)
 
         lines = [f"当前时间：{now_str}"]
         if ctx.app_name or ctx.window_title:
@@ -99,7 +112,7 @@ class PetEngine:
         if recalled:
             lines.append("长期记忆参考：\n- " + "\n- ".join(recalled))
         if recent:
-            lines.append("最近刚说过的话（请换个完全不同的话题和角度）：\n- " + "\n- ".join(recent))
+            lines.append("最近刚说过的话（绝对不要重复类似的句式、意象或梗，比如别老提燕尾服/小鱼干/光标）：\n- " + "\n- ".join(recent))
 
         screenshot = capture_screenshot_png() if use_vision else None
         if screenshot and skip_if_unchanged and not self._screen_diff.has_changed(screenshot):
@@ -107,7 +120,7 @@ class PetEngine:
 
         reaction = self.llm.generate_reaction(
             self._base_system_prompt("reaction"),
-            "\n".join(lines) + "\n自由发挥一句此刻的气泡台词和动作（不要老是提醒吃饭、喝水、专注或早睡）。",
+            "\n".join(lines) + f"\n本次灵感切入角度：{angle}。\n请自由发挥一句新鲜、不重复的气泡台词和动作（不要提醒吃饭、喝水、专注或早睡）。",
             screenshot_png=screenshot,
         )
 

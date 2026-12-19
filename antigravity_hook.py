@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IDE / Agent lifecycle hook bridge -> KuroCat with real tool context & LLM Stop summary."""
+"""IDE / Agent lifecycle hook bridge -> KuroCat with real tool context, steps, tokens & approval tracking."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ import json
 import os
 import random
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from llm_client import LLMClient, extract_plain_line
 
@@ -35,25 +37,158 @@ def _load_cfg() -> dict:
 
 
 def _short(text: str, limit: int = 24) -> str:
-    clean = " ".join(text.strip().split())
+    clean = " ".join(str(text).strip().split())
     return clean if len(clean) <= limit else clean[: limit - 1] + "…"
 
 
+def _safe_id(raw: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in raw) or "default"
+
+
+def _parse_arg_val(val: Any) -> Any:
+    """Decode JSON-stringified argument values emitted in Antigravity transcripts."""
+    if isinstance(val, str):
+        s = val.strip()
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("{") and s.endswith("}")) or (
+            s.startswith("[") and s.endswith("]")
+        ):
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                return val
+    return val
+
+
+def _extract_tool_call(data: dict) -> tuple[str, dict]:
+    """Extract (tool_name, tool_args) from Antigravity toolCall or legacy hook schemas."""
+    tc = data.get("toolCall")
+    if isinstance(tc, dict):
+        name = str(tc.get("name") or "")
+        args = tc.get("args")
+        if isinstance(args, str):
+            args = _parse_arg_val(args)
+        if not isinstance(args, dict):
+            args = {}
+        return name, args
+
+    name = str(data.get("tool_name") or data.get("toolName") or data.get("tool") or "")
+    args = data.get("tool_input") or data.get("toolInput") or data.get("input") or data.get("args") or {}
+    if isinstance(args, str):
+        args = _parse_arg_val(args)
+    if not isinstance(args, dict):
+        args = {}
+    return name, args
+
+
 def _extract_target(tool_input: dict) -> str:
-    for key in ("Path", "file_path", "TargetFile", "path"):
-        val = tool_input.get(key)
+    for key in ("Path", "file_path", "filePath", "TargetFile", "path"):
+        val = _parse_arg_val(tool_input.get(key))
         if isinstance(val, str) and val.strip():
             return os.path.basename(val.strip())
     for key in ("CommandLine", "command", "cmd"):
-        val = tool_input.get(key)
+        val = _parse_arg_val(tool_input.get(key))
         if isinstance(val, str) and val.strip():
             parts = val.strip().split()
-            return _short(os.path.basename(parts[0]) + " " + " ".join(parts[1:3]), 22)
-    for key in ("query", "Query"):
-        val = tool_input.get(key)
+            return _short(os.path.basename(parts[0]) + " " + " ".join(parts[1:3]), 24)
+    for key in ("query", "Query", "focus", "Role", "TypeName"):
+        val = _parse_arg_val(tool_input.get(key))
         if isinstance(val, str) and val.strip():
-            return _short(val, 20)
+            return _short(val, 22)
     return ""
+
+
+def _read_transcript_state(transcript_path: str, conv_id: str) -> dict[str, Any]:
+    """Incrementally tail Antigravity transcript.jsonl for steps, focus, and token counts."""
+    empty: dict[str, Any] = {
+        "path": transcript_path,
+        "offset": 0,
+        "focus": "",
+        "steps": [],
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+    }
+    if not transcript_path or not os.path.exists(transcript_path):
+        return empty
+
+    cache_file = Path(f"/tmp/kurocat_agy_tx_{_safe_id(conv_id or transcript_path)}.json")
+    state = dict(empty)
+    if cache_file.exists():
+        try:
+            loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and loaded.get("path") == transcript_path:
+                state.update(loaded)
+        except Exception:
+            pass
+
+    try:
+        size = os.path.getsize(transcript_path)
+        offset = int(state.get("offset") or 0)
+        if size < offset:
+            offset = 0
+            state["input_tokens"] = 0
+            state["output_tokens"] = 0
+            state["cache_read_tokens"] = 0
+        if size > offset:
+            with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(offset)
+                chunk = f.read()
+                state["offset"] = f.tell()
+            for line in chunk.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if evt.get("type") == "PLANNER_RESPONSE":
+                    state["input_tokens"] = int(state.get("input_tokens") or 0) + int(evt.get("input_tokens") or 0)
+                    state["output_tokens"] = int(state.get("output_tokens") or 0) + int(evt.get("output_tokens") or 0)
+                    state["cache_read_tokens"] = int(state.get("cache_read_tokens") or 0) + int(
+                        evt.get("cache_read_tokens") or 0
+                    )
+                    for tc in evt.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        tname = str(tc.get("name") or "")
+                        targs = tc.get("args") or {}
+                        if not isinstance(targs, dict):
+                            continue
+                        if tname == "update_focus":
+                            focus_val = _parse_arg_val(targs.get("focus"))
+                            if isinstance(focus_val, str) and focus_val.strip():
+                                state["focus"] = focus_val.strip()
+                        elif tname == "update_steps":
+                            steps_val = _parse_arg_val(targs.get("steps"))
+                            if isinstance(steps_val, list):
+                                state["steps"] = steps_val
+            try:
+                cache_file.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+    except OSError:
+        pass
+    return state
+
+
+def _format_step_prefix(tx_state: dict[str, Any]) -> tuple[str, str]:
+    """Return (short_badge, current_step_title), e.g. ('[2/5]', '修复登录接口')."""
+    steps = tx_state.get("steps") or []
+    if not isinstance(steps, list) or not steps:
+        return "", ""
+    total = len(steps)
+    done_cnt = sum(1 for s in steps if isinstance(s, dict) and s.get("status") == "done")
+    in_prog = [
+        str(s.get("title") or "").strip()
+        for s in steps
+        if isinstance(s, dict) and s.get("status") == "in_progress" and s.get("title")
+    ]
+    if in_prog:
+        idx = min(done_cnt + 1, total)
+        return f"[{idx}/{total}]", in_prog[0]
+    if done_cnt == total:
+        return f"[{total}/{total}]", "全部完成"
+    return f"[{done_cnt}/{total}]", ""
 
 
 def _load_live_lines() -> dict[str, list[str]]:
@@ -83,38 +218,138 @@ def _pick(pool: list[str], category: str = "", target: str = "") -> str:
     return picked
 
 
-def _describe_tool(tool_name: str, tool_input: dict) -> tuple[str, str, bool, str]:
+def _describe_tool(tool_name: str, tool_input: dict) -> tuple[str, str, bool, str, bool, bool]:
+    """Return (status, bubble_text, auto_type, short_desc, sound, is_approval_candidate)."""
     t = tool_name.lower()
     target = _extract_target(tool_input)
+
+    if any(k in t for k in ("ask_question", "question", "confirm", "request_user")):
+        q_text = ""
+        qs = _parse_arg_val(tool_input.get("questions"))
+        if isinstance(qs, list) and qs and isinstance(qs[0], dict):
+            q_text = str(qs[0].get("question") or "").strip()
+        if not q_text:
+            q_text = str(_parse_arg_val(tool_input.get("question")) or "").strip()
+        msg = f"等你确认: {_short(q_text, 28)}" if q_text else "喵呜？等你点头确认呢~"
+        return ("waiting", msg, False, msg, True, False)
+
+    if t == "update_steps":
+        steps = _parse_arg_val(tool_input.get("steps"))
+        if isinstance(steps, list) and steps:
+            done_cnt = sum(1 for s in steps if isinstance(s, dict) and s.get("status") == "done")
+            in_prog = [str(s.get("title") or "") for s in steps if isinstance(s, dict) and s.get("status") == "in_progress"]
+            title = in_prog[0] if in_prog else "更新进度"
+            idx = min(done_cnt + 1, len(steps)) if in_prog else done_cnt
+            desc = f"[{idx}/{len(steps)}] {_short(title, 26)}"
+            return ("thinking", desc, False, desc, False, False)
+
+    if t == "update_focus":
+        focus = str(_parse_arg_val(tool_input.get("focus")) or "").strip()
+        desc = _short(focus, 32) if focus else "切换当前阶段目标"
+        return ("thinking", desc, False, desc, False, False)
+
     if any(k in t for k in ("edit", "write", "replace", "create")):
-        pool = [
-            f"又在改 {target}？别越改越烂喵" if target else "又在改代码？这次别出Bug喵",
-            f"改 {target} 中，希望这次能跑通喵" if target else "勉强帮你盯着敲代码喵~",
-        ]
-        return ("working", _pick(pool, "editing", target), True, f"编辑 {target or tool_name}")
+        verb = "新建" if "write" in t or "create" in t else "编辑"
+        desc = f"{verb} {target}" if target else f"{verb}代码"
+        return ("working", desc, True, desc, False, True)
+
     if any(k in t for k in ("run_command", "bash", "shell", "command")):
-        cmd_raw = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
+        cmd_raw = str(_parse_arg_val(tool_input.get("CommandLine") or tool_input.get("command")) or "")
+        summary = str(_parse_arg_val(tool_input.get("toolSummary")) or "").strip()
         if any(w in cmd_raw.lower() for w in ("pytest", "unittest", "vitest", "jest", "cargo test", "npm test", "go test")):
-            return ("working", _pick(["跑测试中，别又全红打脸喵", "祈祷测试全绿吧，菜鸡主人喵~"], "testing", target), True, f"测试 {target or '用例'}")
-        pool = [
-            f"跑 {target} 了，可别炸了喵" if target else "跑命令中，本喵先捂耳朵了喵",
-            f"又跑 {target}？祝你好运喵~" if target else "在跑命令呢，千万别报错喵",
-        ]
-        return ("working", _pick(pool, "running", target), True, f"运行 {target or '命令'}")
+            desc = f"测试: {_short(summary or target, 24)}" if (summary or target) else "运行测试"
+            return ("working", desc, True, desc, False, True)
+        if summary and target:
+            desc = f"{_short(summary, 16)}: {target}"
+        elif summary:
+            desc = _short(summary, 28)
+        else:
+            desc = f"运行 {target or '命令'}"
+        return ("working", desc, True, desc, False, True)
+
     if any(k in t for k in ("read", "grep", "find", "list", "view")):
-        pool = [
-            f"翻 {target} 呢？早干嘛去了喵" if target else "翻代码找线索中，真费劲喵",
-            f"盯 {target} 半天了，看懂没喵？" if target else "帮笨蛋主人查代码结构中喵…",
-        ]
-        return ("thinking", _pick(pool, "reading", target), False, f"查看 {target or tool_name}")
+        line_hint = ""
+        s_line = tool_input.get("StartLine")
+        e_line = tool_input.get("EndLine")
+        if s_line is not None and e_line is not None:
+            line_hint = f" L{s_line}-{e_line}"
+        desc = f"查看 {target}{line_hint}" if target else "检索代码"
+        return ("thinking", desc, False, desc, False, False)
+
+    if "subagent" in t or "swarm" in t:
+        role = str(_parse_arg_val(tool_input.get("Role") or tool_input.get("TypeName")) or "").strip()
+        desc = f"派发子代理: {_short(role, 20)}" if role else "协调子代理中"
+        return ("working", desc, False, desc, False, False)
+
     if any(k in t for k in ("search_web", "browser", "web")):
-        return ("working", _pick(["又不会了？本喵帮你搜搜喵", f"查 {target} 中，真拿你没办法喵"], "searching", target), True, f"搜索 {target or '网页'}")
-    return ("working", _pick(["苦力猫上线干活中喵~", f"用 {target or tool_name} 凑合干活喵"], "running", target), True, target or tool_name)
+        desc = f"搜索 {target}" if target else "检索网页信息"
+        return ("working", desc, True, desc, False, False)
+
+    if t.startswith("mcp_"):
+        short_tool = tool_name.split("_")[-1]
+        desc = f"MCP: {_short(short_tool, 24)}"
+        return ("working", desc, True, desc, False, True)
+
+    desc = target or tool_name or "处理工具"
+    return ("working", _short(desc, 32), True, desc, False, False)
+
+
+def _compose_text(step_badge: str, step_title: str, focus: str, body: str) -> str:
+    """Combine step badge + body cleanly within KuroCat's 68-char bubble limit."""
+    parts: list[str] = []
+    if step_badge:
+        parts.append(step_badge)
+    if body:
+        parts.append(body)
+    elif step_title:
+        parts.append(step_title)
+    elif focus:
+        parts.append(focus)
+    return _short(" ".join(parts), 68)
+
+
+def _pending_file(sid: str) -> Path:
+    return Path(f"/tmp/kurocat_agy_pending_{_safe_id(sid)}.json")
+
+
+def _write_pending(
+    sid: str,
+    source: str,
+    tool: str,
+    desc: str,
+    step_badge: str,
+    tokens: dict[str, int],
+) -> None:
+    try:
+        _pending_file(sid).write_text(
+            json.dumps(
+                {
+                    "session": sid,
+                    "source": source,
+                    "tool": tool,
+                    "desc": desc,
+                    "step_badge": step_badge,
+                    "started_at": time.time(),
+                    "notified_waiting": False,
+                    "tokens": tokens,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _clear_pending(sid: str) -> None:
+    try:
+        _pending_file(sid).unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _record_session_action(sid: str, action_desc: str) -> list[str]:
-    safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in sid)
-    state_file = Path(f"/tmp/kurocat_agy_{safe_id}.json")
+    state_file = Path(f"/tmp/kurocat_agy_{_safe_id(sid)}.json")
     items: list[str] = []
     if state_file.exists():
         try:
@@ -132,8 +367,7 @@ def _record_session_action(sid: str, action_desc: str) -> list[str]:
 
 
 def _pop_session_actions(sid: str) -> list[str]:
-    safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in sid)
-    state_file = Path(f"/tmp/kurocat_agy_{safe_id}.json")
+    state_file = Path(f"/tmp/kurocat_agy_{_safe_id(sid)}.json")
     items: list[str] = []
     if state_file.exists():
         try:
@@ -230,64 +464,123 @@ def handle_hook_event(data: dict, cfg: dict | None = None, client_name: str | No
         or "Antigravity"
     )
     event = str(
-        data.get("hook_event_name")
-        or data.get("hookEventName")
+        data.get("hookEventName")
+        or data.get("hook_event_name")
         or data.get("event")
         or data.get("type")
         or ""
     )
-    tool = str(
-        data.get("tool_name")
-        or data.get("toolName")
-        or data.get("tool")
-        or ""
-    )
-    tool_input = (
-        data.get("tool_input")
-        or data.get("toolInput")
-        or data.get("input")
-        or data.get("args")
-        or {}
-    )
-    if not isinstance(tool_input, dict):
-        tool_input = {}
+    tool, tool_input = _extract_tool_call(data)
+
     cwd = str(data.get("cwd") or data.get("workspace") or "")
+    if not cwd and isinstance(data.get("workspacePaths"), list) and data["workspacePaths"]:
+        cwd = str(data["workspacePaths"][0] or "")
     cwd_name = os.path.basename(cwd.rstrip("/")) if cwd else ""
     sid = f"{client}·{cwd_name}" if cwd_name else client
+    source = f"{client} · {cwd_name}" if cwd_name else client
+
+    conv_id = str(data.get("conversationId") or data.get("conversation_id") or "")
+    transcript_path = str(data.get("transcriptPath") or data.get("transcript_path") or "")
+    tx_state = _read_transcript_state(transcript_path, conv_id)
+    step_badge, step_title = _format_step_prefix(tx_state)
+    focus = str(tx_state.get("focus") or "")
+    tokens = {
+        "inputTokens": int(tx_state.get("input_tokens") or 0),
+        "outputTokens": int(tx_state.get("output_tokens") or 0),
+        "cacheReadTokens": int(tx_state.get("cache_read_tokens") or 0),
+    }
 
     if event in ("SessionStart", "session_start"):
+        _clear_pending(sid)
         fallback = _pick(["本喵勉强上线监工了喵~", "又来写Bug了？本喵盯着你呢喵"])
-        text = _llm_line(cfg, f"{client} 刚上线开始新会话（项目：{cwd_name or '桌面'}）", fallback, 1.8)
+        text = _llm_line(cfg, f"{client} 刚上线开始新会话（项目：{cwd_name or '桌面'}）", fallback, 1.5)
         status, auto_type, sound, ttl = "thinking", False, False, 15000
-    elif event in ("PreInvocation", "pre_invocation", "PreToolUse", "pre_tool_use") and not tool:
-        fallback = _pick(["托腮想怎么收拾这烂摊子喵…", "动脑子中，别吵本喵喵…"], "thinking")
-        text = _llm_line(cfg, f"{client} 正在思考下一步怎么做", fallback, 1.8)
+
+    elif event in ("PreInvocation", "pre_invocation"):
+        inv_num = int(data.get("invocationNum") or 0)
+        last_input = str(data.get("lastUserInput") or "").strip()
+        if inv_num == 0 and last_input:
+            body = f"收到任务: {_short(last_input, 26)}"
+        elif step_title:
+            body = step_title
+        elif focus:
+            body = focus
+        else:
+            body = _pick(["托腮思考下一步喵…", "动脑子中，别吵本喵喵…"], "thinking")
+        text = _compose_text(step_badge, step_title, focus, body)
         status, auto_type, sound, ttl = "thinking", False, False, 180000
-    elif tool or event in ("PostToolUse", "post_tool_use", "PreToolUse", "pre_tool_use"):
-        status, fallback, auto_type, desc = _describe_tool(tool or "tool", tool_input)
+
+    elif event in ("PreToolUse", "pre_tool_use"):
+        status, body, auto_type, desc, sound, is_approval = _describe_tool(tool or "tool", tool_input)
         _record_session_action(sid, desc)
-        text = _llm_line(cfg, f"{client} 正在{desc}", fallback, 1.8)
-        sound, ttl = False, 180000
+        text = _compose_text(step_badge, step_title, focus, body)
+        ttl = 180000
+        if is_approval:
+            _write_pending(sid, source, tool, desc, step_badge, tokens)
+        else:
+            _clear_pending(sid)
+
+    elif event in ("PostToolUse", "post_tool_use"):
+        _clear_pending(sid)
+        err = str(data.get("error") or "").strip()
+        if err:
+            status, auto_type, sound, ttl = "error", False, True, 6000
+            body = f"{tool or '工具'}出错: {_short(err, 24)}"
+            text = _compose_text(step_badge, step_title, focus, body)
+        else:
+            _, body, _, desc, _, _ = _describe_tool(tool or "tool", tool_input)
+            _record_session_action(sid, desc)
+            status, auto_type, sound, ttl = "thinking", False, False, 180000
+            next_hint = step_title or focus or f"刚完成: {desc}"
+            text = _compose_text(step_badge, step_title, focus, next_hint)
+
     elif event in ("Stop", "stop"):
+        _clear_pending(sid)
         actions = _pop_session_actions(sid)
-        detail = "、".join(actions) if actions else "一轮对话处理"
+        term_reason = str(data.get("terminationReason") or data.get("termination_reason") or "").strip()
+        err = str(data.get("error") or "").strip()
+
+        if term_reason == "USER_CANCELED":
+            _post_kurocat(cfg, {"session": sid, "source": source, "status": "idle", "ttlMs": 500})
+            return {"event": event, "status": "idle", "text": ""}
+
+        if term_reason in ("ERROR", "MAX_TOKEN_BUDGET_EXCEEDED", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS") or err:
+            reason_text = _short(err or term_reason, 36)
+            _post_kurocat(
+                cfg,
+                {
+                    "session": sid,
+                    "source": source,
+                    "status": "error",
+                    "text": f"任务中断: {reason_text}"[:68],
+                    "sound": True,
+                    "ttlMs": 8000,
+                    **{k: v for k, v in tokens.items() if v > 0},
+                },
+            )
+            _post_trigger_action(cfg, f"唔…任务中断了喵 ({reason_text})", action="grumpy", ttl_ms=6000)
+            return {"event": event, "status": "error", "text": reason_text}
+
+        detail = "、".join(actions) if actions else (step_title or focus or "一轮对话处理")
         proj = f"项目 {cwd_name}，" if cwd_name else ""
         fallback = _pick(["居然真搞定了？勉强夸你一句喵~", "总算写完了，手没废吧喵？"], "done")
         text = _llm_line(cfg, f"{client}（{proj}刚完成了：{detail}）", fallback, 2.5)
-        _post_kurocat(cfg, {"session": sid, "source": client, "status": "idle", "ttlMs": 500})
+        _post_kurocat(cfg, {"session": sid, "source": source, "status": "idle", "ttlMs": 500})
         _post_trigger_action(cfg, text, action="happy", ttl_ms=6000)
         return {"event": event, "status": "idle", "text": text}
+
     elif event in ("SessionEnd", "session_end"):
+        _clear_pending(sid)
         _pop_session_actions(sid)
-        _post_kurocat(cfg, {"session": sid, "source": client, "status": "idle", "ttlMs": 500})
+        _post_kurocat(cfg, {"session": sid, "source": source, "status": "idle", "ttlMs": 500})
         return {"event": event, "status": "idle", "text": ""}
+
     else:
-        fallback = _pick(["托腮想怎么收拾这烂摊子喵…", "盯梢中，别想摸鱼喵…"], "thinking")
-        text = _llm_line(cfg, f"{client} 正在处理任务", fallback, 1.8)
+        body = step_title or focus or _pick(["托腮想怎么收拾这烂摊子喵…", "盯梢中，别想摸鱼喵…"], "thinking")
+        text = _compose_text(step_badge, step_title, focus, body)
         status, auto_type, sound, ttl = "thinking", False, False, 180000
 
-    source = f"{client} · {cwd_name}" if cwd_name else client
-    payload = {
+    payload: dict[str, Any] = {
         "session": sid,
         "source": source,
         "status": status,
@@ -296,6 +589,11 @@ def handle_hook_event(data: dict, cfg: dict | None = None, client_name: str | No
         "sound": sound,
         "ttlMs": ttl,
     }
+    if tool:
+        payload["tool"] = tool
+    for k, v in tokens.items():
+        if v > 0:
+            payload[k] = v
     _post_kurocat(cfg, payload)
     return payload
 
@@ -313,6 +611,7 @@ def main() -> int:
     except json.JSONDecodeError:
         data = {}
     handle_hook_event(data, client_name=args.client)
+    sys.stdout.write("{}\n")
     return 0
 
 

@@ -157,7 +157,7 @@ class LLMClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            temperature=0.85,
+            temperature=0.95,
             max_tokens=400,
         )
         return self._parse_reaction(raw_text)
@@ -260,30 +260,34 @@ class LLMClient:
 
     def generate_live_lines(self, persona: str, recent_avoid: list[str] | None = None) -> dict[str, list[str]]:
         """Batch-generate fresh cat lines per coding state for zero-latency hook rotation."""
-        avoid_str = "、".join(recent_avoid[-8:]) if recent_avoid else "无"
+        avoid_str = "、".join(recent_avoid[-10:]) if recent_avoid else "无"
+        keys = ("editing", "running", "testing", "reading", "searching", "thinking", "waiting", "error", "done")
         prompt = (
             f"参考性格：{persona}\n"
             "请为桌面小猫生成一组编程陪伴气泡台词，严格只输出一个合法的 JSON 对象（双引号，不要 Markdown 代码块，台词内不要出现双引号）。\n"
             "键名必须是：editing, running, testing, reading, searching, thinking, waiting, error, done。\n"
-            "每个键对应一个包含 2 条不同短句的数组（每条 <=24字）。\n"
-            "内容和风格由你自由发挥（吐槽、接梗、自言自语、点评或犯懒），不要老是提醒吃饭、喝水、休息或专注。\n"
+            "每个键对应一个包含 4 条不同短句的数组（每条 <=24字，风格多变，不要老用'小鱼干/燕尾服/光标/反重力'这些重复梗）。\n"
             "其中 editing/running/reading 可适当包含 {target} 占位符表示文件名或命令。\n"
             f"请避开最近用过的句子：{avoid_str}"
         )
-        raw = self._call_completions([{"role": "user", "content": prompt}], temperature=0.9, max_tokens=1600)
-        parsed = _parse_structured_dict(raw)
-        if not parsed:
-            raise ValueError("no valid json in generate_live_lines")
-        keys = ("editing", "running", "testing", "reading", "searching", "thinking", "waiting", "error", "done")
+        raw = self._call_completions([{"role": "user", "content": prompt}], temperature=0.95, max_tokens=2000)
+        parsed = _parse_structured_dict(raw) or {}
+
+        # Recover individual key arrays even if the outer JSON was truncated
         result: dict[str, list[str]] = {}
         for k in keys:
-            vals = parsed.get(k)
+            vals = parsed.get(k) if isinstance(parsed, dict) else None
+            if not isinstance(vals, list):
+                m = re.search(rf'["\']{k}["\']\s*:\s*\[(.*?)\]', raw, flags=re.DOTALL)
+                if m:
+                    vals = re.findall(r'"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'', m.group(1))
+                    vals = [a or b for a, b in vals]
             if isinstance(vals, list):
                 clean_vals = [str(v).strip()[:60] for v in vals if str(v).strip()]
                 if clean_vals:
                     result[k] = clean_vals
         if not result:
-            raise ValueError("empty live lines")
+            raise ValueError("no valid json in generate_live_lines")
         return result
 
     @staticmethod
